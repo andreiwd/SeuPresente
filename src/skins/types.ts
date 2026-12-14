@@ -8,7 +8,15 @@ export interface SkinSceneConfig {
   ambientGlowColor: string;
   spotlightGradient: string;
   vignetteGradient: string;
-  particlePreset: 'candle-embers' | 'stage-dust';
+  particlePreset:
+    | 'candle-embers'
+    | 'stage-dust'
+    | 'party-sparkles'
+    | 'amber-bubbles'
+    | 'garage-sparks'
+    | 'track-embers'
+    | 'arcade-pixels'
+    | 'gold-glints';
   particleColor: string;
 }
 
@@ -32,7 +40,15 @@ export interface SkinMotionProfile {
   shuffleStepMs: number;
   dealMs: number;
   revealMs: number;
-  revealStyle: 'warm-bloom' | 'stage-spotlight';
+  revealStyle:
+    | 'warm-bloom'
+    | 'stage-spotlight'
+    | 'birthday-celebration'
+    | 'boteco-lights'
+    | 'racing-turbo'
+    | 'moto-speed'
+    | 'arcade-quest'
+    | 'executive-shine';
 }
 
 export interface SkinAudioProfile {

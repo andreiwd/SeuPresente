@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { RefreshCw, Volume2, VolumeX } from 'lucide-react';
+import { RefreshCw, Sparkles, Volume2, VolumeX } from 'lucide-react';
 import { soundEngine } from '../audio/soundEngine';
-import { api, type PlayRoundResponse } from '../lib/api';
+import { api, type PlayRoundResponse, type RevealedSlotGift } from '../lib/api';
+import type { GiftType } from '../shared/giftFormat';
 import { getSkin } from '../skins/registry';
+import { RevealCelebrationOverlay } from './RevealCelebrationOverlay';
 import { TableBackdrop } from './TableBackdrop';
 import { TactileCard } from './TactileCard';
 
@@ -40,6 +42,7 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
   const [sealRetryMessage, setSealRetryMessage] = useState<string | null>(null);
   const [choosingSlot, setChoosingSlot] = useState<number | null>(null);
   const [revealFlipped, setRevealFlipped] = useState(false);
+  const [showSpotlightOverlay, setShowSpotlightOverlay] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -253,9 +256,11 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
         chosenSlot: res.chosenSlot,
         chosenAt: res.chosenAt,
         chosenGift: res.chosenGift,
+        revealedSlots: res.revealedSlots,
       });
 
       // Dramatic suspense pause before flipping the centerpiece card
+      setShowSpotlightOverlay(true);
       setRevealFlipped(false);
       await wait(reduced ? 180 : 420);
       if (!mountedRef.current) return;
@@ -268,7 +273,14 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
         payload?: {
           status?: string;
           chosenSlot?: number;
-          chosenGift?: { name: string; hint: string; imageUrl: string } | null;
+          chosenGift?: {
+            giftType: GiftType;
+            name: string;
+            hint: string;
+            cashValueCents: number | null;
+            imageUrl: string | null;
+          } | null;
+          revealedSlots?: RevealedSlotGift[];
         };
       };
 
@@ -282,6 +294,7 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
           chosenSlot: typed.payload.chosenSlot ?? 0,
           chosenAt: Date.now(),
           chosenGift: typed.payload.chosenGift ?? null,
+          revealedSlots: typed.payload.revealedSlots,
         });
         setRevealFlipped(true);
       } else {
@@ -516,21 +529,44 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
 
         {/* THE CARD TABLE STAGE */}
         {isChosen ? (
-          /* Dramatic Centerpiece Revelation + Receding Unchosen Cards */
+          /* Dramatic Centerpiece Revelation + Smaller Unchosen Cards on Full Table */
           <div className="w-full flex flex-col items-center gap-8">
-            <div className="relative flex flex-wrap items-center justify-center gap-3 sm:gap-6 w-full py-4">
+            <div className="relative flex flex-wrap items-center justify-center gap-3 sm:gap-5 w-full py-4">
               {Array.from({ length: round.cardCount }, (_, slotIdx) => {
                 const isWinner = slotIdx === round.chosenSlot;
                 if (!isWinner) {
+                  const slotGift = round.revealedSlots?.find(
+                    (item) => item.slot === slotIdx
+                  );
                   return (
                     <motion.div
                       key={`unchosen-${slotIdx}`}
-                      initial={{ opacity: 0.7, scale: 0.92 }}
-                      animate={{ opacity: 0.34, scale: 0.82 }}
+                      initial={{ opacity: 0.75, scale: 0.94 }}
+                      animate={{ opacity: 0.9, scale: 0.9 }}
                       transition={{ duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
-                      className="hidden md:block"
+                      className="flex flex-col items-center gap-2"
                     >
-                      <TactileCard skin={skin} faceUp={false} compact dimmed />
+                      <TactileCard
+                        skin={skin}
+                        faceUp={revealFlipped && Boolean(slotGift)}
+                        compact
+                        dimmed
+                        data={
+                          slotGift
+                            ? {
+                                giftType: slotGift.giftType,
+                                name: slotGift.name,
+                                hint: slotGift.hint,
+                                cashValueCents: slotGift.cashValueCents,
+                                imageUrl: slotGift.imageUrl,
+                              }
+                            : null
+                        }
+                        slotLabel={`Carta ${slotIdx + 1}`}
+                      />
+                      <span className="rounded bg-black/75 border border-white/10 px-2.5 py-0.5 text-[11px] font-medium text-[#e0d4c7] tabular-nums">
+                        Carta {slotIdx + 1} · Não escolhida
+                      </span>
                     </motion.div>
                   );
                 }
@@ -544,8 +580,12 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
                       duration: reduced ? 0.25 : 0.7,
                       ease: [0.22, 1, 0.36, 1],
                     }}
-                    className="z-20"
+                    className="z-20 flex flex-col items-center gap-2.5"
                   >
+                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-[#140e0b]/92 border border-amber-300/60 px-3 py-1 text-[11px] uppercase tracking-[0.14em] text-amber-200 font-semibold shadow-[0_8px_22px_rgba(0,0,0,0.65)]">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                      <span>Carta escolhida · Carta {slotIdx + 1}</span>
+                    </span>
                     <TactileCard
                       skin={skin}
                       faceUp={revealFlipped}
@@ -562,7 +602,7 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ duration: 0.5, delay: 0.15 }}
-                className={`max-w-md w-full rounded-2xl p-5 text-center space-y-1.5 ${skin.card.panelSurfaceClass}`}
+                className={`max-w-md w-full rounded-2xl p-5 text-center space-y-2 ${skin.card.panelSurfaceClass}`}
               >
                 <p className="text-xs uppercase tracking-[0.16em] text-amber-300 font-semibold">
                   Carta {(round.chosenSlot ?? 0) + 1} · {skin.copy.revealTagline}
@@ -570,7 +610,19 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
                 <p className="font-display text-2xl text-[#fcf6ee]">
                   {round.chosenGift.name}
                 </p>
-                <p className="text-sm text-[#d4c8ba]">{round.chosenGift.hint}</p>
+                {round.chosenGift.hint && (
+                  <p className="text-sm text-[#d4c8ba]">{round.chosenGift.hint}</p>
+                )}
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowSpotlightOverlay(true)}
+                    className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold cursor-pointer ${skin.card.accentButtonClass}`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Destacar meu presente</span>
+                  </button>
+                </div>
               </motion.div>
             )}
           </div>
@@ -607,8 +659,10 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
                         skin={skin}
                         faceUp={faceUp}
                         data={{
+                          giftType: gift.giftType,
                           name: gift.name,
                           hint: gift.hint,
+                          cashValueCents: gift.cashValueCents,
                           imageUrl: gift.imageUrl,
                         }}
                       />
@@ -676,6 +730,18 @@ export function RecipientPlayView({ slug }: RecipientPlayViewProps) {
           </div>
         )}
       </main>
+
+      {isChosen && showSpotlightOverlay && (
+        <RevealCelebrationOverlay
+          skin={skin}
+          recipientName={round.recipientName}
+          chosenSlot={round.chosenSlot ?? 0}
+          chosenGift={round.chosenGift}
+          revealFlipped={revealFlipped}
+          reducedMotion={reduced}
+          onMinimizeToTable={() => setShowSpotlightOverlay(false)}
+        />
+      )}
     </TableBackdrop>
   );
 }

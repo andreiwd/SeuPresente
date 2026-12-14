@@ -19,7 +19,7 @@ export function getEmailProviderMode(): EmailProviderMode {
 interface DispatchEmailParams {
   creatorId: string;
   roundId?: string | null;
-  emailType: 'CADASTRO' | 'LOGIN' | 'GABARITO' | 'RESULTADO';
+  emailType: 'CADASTRO' | 'LOGIN' | 'REDEFINICAO' | 'GABARITO' | 'RESULTADO';
   to: string;
   subject: string;
   html: string;
@@ -46,7 +46,7 @@ async function sendViaResend(to: string, subject: string, html: string, text: st
   const apiKey = process.env.RESEND_API_KEY!.trim();
   const from =
     process.env.EMAIL_FROM?.trim() ||
-    'Mesa de Presentes <entrecartas@taquaritinganoticias.com.br>';
+    'Seu Presente <entrecartas@taquaritinganoticias.com.br>';
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
@@ -191,11 +191,11 @@ export async function sendWelcomeRegistrationEmail(params: {
   const safeName = escapeHtml(params.name);
   const safeEmail = escapeHtml(params.email);
   const safeUrl = escapeHtml(params.appUrl);
-  const subject = 'Bem-vindo(a) aos bastidores da Mesa de Presentes';
+  const subject = 'Bem-vindo(a) aos bastidores do Seu Presente';
   const bodyHtml = `
     <p style="margin:0 0 16px;">Olá, <strong>${safeName}</strong>,</p>
     <p style="margin:0 0 16px;">
-      Seu cadastro nos bastidores da Mesa de Presentes foi concluído com sucesso.
+      Seu cadastro nos bastidores do Seu Presente foi concluído com sucesso.
     </p>
     <div style="background-color:#110d0c;border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:16px 18px;margin-bottom:20px;font-size:14px;">
       <div style="margin-bottom:6px;"><strong style="color:#c89b3c;">Nome:</strong> ${safeName}</div>
@@ -210,7 +210,7 @@ export async function sendWelcomeRegistrationEmail(params: {
       </a>
     </p>
   `;
-  const text = `Olá, ${params.name}!\n\nSeu cadastro na Mesa de Presentes foi concluído.\nNome: ${params.name}\nE-mail: ${params.email}\n\nÉ para este e-mail que enviaremos o gabarito secreto e o resultado de cada rodada.\nAcesse seus bastidores: ${params.appUrl}`;
+  const text = `Olá, ${params.name}!\n\nSeu cadastro no Seu Presente foi concluído.\nNome: ${params.name}\nE-mail: ${params.email}\n\nÉ para este e-mail que enviaremos o gabarito secreto e o resultado de cada rodada.\nAcesse seus bastidores: ${params.appUrl}`;
 
   return dispatchCreatorEmail({
     creatorId: params.creatorId,
@@ -223,6 +223,50 @@ export async function sendWelcomeRegistrationEmail(params: {
       bodyHtml,
       footerNote:
         'Por segurança, nunca enviamos sua senha por e-mail. Garanta que o presenteado não tenha acesso a esta caixa de entrada.',
+    }),
+    text,
+  });
+}
+
+export async function sendPasswordResetEmail(params: {
+  creatorId: string;
+  name: string;
+  email: string;
+  resetUrl: string;
+}) {
+  const safeName = escapeHtml(params.name || 'Criador');
+  const safeUrl = escapeHtml(params.resetUrl);
+  const subject = 'Redefinição de senha — Seu Presente';
+  const bodyHtml = `
+    <p style="margin:0 0 16px;">
+      Olá, <strong>${safeName}</strong>! Recebemos uma solicitação para criar uma nova senha de acesso aos seus bastidores no <strong>Seu Presente</strong>.
+    </p>
+    <p style="margin:0 0 22px;color:#c7bcb0;">
+      Toque no botão abaixo para escolher uma nova senha. Este link é pessoal, de uso único e válido por 30 minutos.
+    </p>
+    <p style="margin:0 0 22px;">
+      <a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background-color:#c89b3c;color:#140e08;text-decoration:none;font-weight:600;border-radius:8px;font-size:14px;">
+        Redefinir minha senha
+      </a>
+    </p>
+    <p style="margin:0;font-size:13px;color:#a89c90;word-break:break-all;">
+      Se o botão não abrir, copie e cole este endereço no navegador:<br/>
+      ${safeUrl}
+    </p>
+  `;
+  const text = `Olá, ${params.name || 'Criador'}!\n\nRecebemos um pedido para redefinir sua senha no Seu Presente.\nAcesse este link (válido por 30 minutos, uso único):\n${params.resetUrl}\n\nSe você não pediu essa alteração, basta ignorar este e-mail.`;
+
+  return dispatchCreatorEmail({
+    creatorId: params.creatorId,
+    emailType: 'REDEFINICAO',
+    to: params.email,
+    subject,
+    html: wrapEmailShell({
+      badge: 'Bastidores do Criador · Segurança',
+      heading: 'Redefina sua senha de acesso',
+      bodyHtml,
+      footerNote:
+        'Se você não solicitou a redefinição de senha, sua senha atual continua protegida e nenhuma alteração será feita.',
     }),
     text,
   });

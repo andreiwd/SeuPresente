@@ -82,9 +82,216 @@
   animation: candleBreath 4.5s ease-in-out infinite;
 }
 
+@keyframes santaSleighGlide {
+  0% {
+    transform: translate3d(-24vw, 18px, 0) rotate(-3deg) scale(0.88);
+    opacity: 0;
+  }
+  8% {
+    opacity: 0.92;
+  }
+  50% {
+    transform: translate3d(42vw, -18px, 0) rotate(-6deg) scale(1);
+    opacity: 0.95;
+  }
+  90% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(114vw, -48px, 0) rotate(-4deg) scale(0.92);
+    opacity: 0;
+  }
+}
+
+.animate-santa-sleigh {
+  animation: santaSleighGlide 13s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+@keyframes snowDrift {
+  0% {
+    transform: translate3d(0, -8vh, 0);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.75;
+  }
+  85% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translate3d(22px, 108vh, 0);
+    opacity: 0;
+  }
+}
+
+.animate-snow-drift {
+  animation: snowDrift 9s linear infinite;
+}
+
+@keyframes twinkleStar {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.2);
+  }
+}
+
+.animate-twinkle {
+  animation: twinkleStar 3.4s ease-in-out infinite;
+}
+
+@keyframes revealHaloSpin {
+  0% {
+    transform: rotate(0deg) scale(1);
+  }
+  50% {
+    transform: rotate(180deg) scale(1.06);
+  }
+  100% {
+    transform: rotate(360deg) scale(1);
+  }
+}
+
+.animate-reveal-halo {
+  animation: revealHaloSpin 18s linear infinite;
+}
+
+@keyframes stageBeamSweep {
+  0%,
+  100% {
+    transform: rotate(-14deg);
+    opacity: 0.35;
+  }
+  50% {
+    transform: rotate(14deg);
+    opacity: 0.65;
+  }
+}
+
+.animate-stage-beam {
+  animation: stageBeamSweep 6.5s ease-in-out infinite;
+}
+
+@keyframes magicArcGlide {
+  0% {
+    transform: translate3d(-18vw, 24px, 0) rotate(-8deg) scale(0.9);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.92;
+  }
+  50% {
+    transform: translate3d(38vw, -22px, 0) rotate(5deg) scale(1.03);
+    opacity: 0.96;
+  }
+  88% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(108vw, -6px, 0) rotate(12deg) scale(0.92);
+    opacity: 0;
+  }
+}
+
+.animate-magic-glide {
+  animation: magicArcGlide 12s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+@keyframes suitFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) rotate(-6deg) scale(0.95);
+    opacity: 0.28;
+  }
+  50% {
+    transform: translate3d(0, -18px, 0) rotate(6deg) scale(1.1);
+    opacity: 0.78;
+  }
+}
+
+.animate-suit-float {
+  animation: suitFloat 4.8s ease-in-out infinite;
+}
+
+@keyframes balloonRise {
+  0% {
+    transform: translate3d(0, 108vh, 0) rotate(-3deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.8;
+  }
+  50% {
+    transform: translate3d(16px, 46vh, 0) rotate(4deg);
+    opacity: 0.85;
+  }
+  88% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate3d(-12px, -22vh, 0) rotate(-3deg);
+    opacity: 0;
+  }
+}
+
+.animate-balloon-rise {
+  animation: balloonRise 13s ease-in-out infinite;
+}
+
+@keyframes bubbleRise {
+  0% {
+    transform: translate3d(0, 104vh, 0) scale(0.75);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.7;
+  }
+  80% {
+    opacity: 0.48;
+  }
+  100% {
+    transform: translate3d(14px, -10vh, 0) scale(1.18);
+    opacity: 0;
+  }
+}
+
+.animate-bubble-rise {
+  animation: bubbleRise 7.5s ease-in infinite;
+}
+
+@keyframes bulbGlow {
+  0%,
+  100% {
+    opacity: 0.68;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+.animate-bulb-glow {
+  animation: bulbGlow 3.2s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-ember,
-  .animate-candle-glow {
+  .animate-candle-glow,
+  .animate-santa-sleigh,
+  .animate-snow-drift,
+  .animate-twinkle,
+  .animate-reveal-halo,
+  .animate-stage-beam,
+  .animate-magic-glide,
+  .animate-suit-float,
+  .animate-balloon-rise,
+  .animate-bubble-rise,
+  .animate-bulb-glow {
     animation: none !important;
   }
 }

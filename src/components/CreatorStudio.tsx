@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  CopyPlus,
   Eye,
   Gift,
   LogOut,
@@ -21,12 +22,21 @@ import {
   type CreatorUser,
   type TopbarNotice,
 } from '../lib/api';
+import { prepareImageForUpload } from '../lib/imageUtils';
+import {
+  buildCashGiftName,
+  formatBrlCurrency,
+  parseBrlMaskInput,
+  type GiftType,
+} from '../shared/giftFormat';
 import type { SkinId } from '../shared/skinsMeta';
 import { AVAILABLE_SKINS, getSkin } from '../skins/registry';
+import { CardBackVisual } from './CardBackVisual';
 import {
   EditableTableCard,
   type EditableGiftDraft,
 } from './EditableTableCard';
+import { PixLogoMark } from './PixValueArt';
 import { TableBackdrop } from './TableBackdrop';
 import { ToastHost, type ToastMessage } from './ToastHost';
 
@@ -43,8 +53,11 @@ interface CreatorStudioProps {
 function createEmptyGiftDraft(): EditableGiftDraft {
   return {
     localKey: crypto.randomUUID(),
+    giftType: 'ITEM',
     name: '',
     hint: '',
+    cashValueCents: null,
+    cashMaskInput: '',
     uploadId: null,
     previewUrl: null,
     uploading: false,
@@ -145,13 +158,29 @@ export function CreatorStudio({
   }
 
   async function handlePhotoUpload(localKey: string, idx: number, file: File) {
+    const localPreview = URL.createObjectURL(file);
+    let previousPreview: string | null = null;
+
     setGifts((prev) =>
-      prev.map((g) =>
-        g.localKey === localKey ? { ...g, uploading: true, error: null } : g
-      )
+      prev.map((g) => {
+        if (g.localKey !== localKey) return g;
+        previousPreview = g.previewUrl;
+        return { ...g, previewUrl: localPreview, uploading: true, error: null };
+      })
     );
+
     try {
-      const uploaded = await api.uploadPhoto(sessionToken, file);
+      const preparedFile = await prepareImageForUpload(file);
+      const uploaded = await api.uploadPhoto(sessionToken, preparedFile);
+
+      // Warm browser cache before swapping out the instant blob preview
+      await new Promise<void>((resolve) => {
+        const probe = new Image();
+        probe.onload = () => resolve();
+        probe.onerror = () => resolve();
+        probe.src = uploaded.imageUrl;
+      });
+
       setGifts((prev) =>
         prev.map((g) =>
           g.localKey === localKey
@@ -160,6 +189,7 @@ export function CreatorStudio({
                 uploadId: uploaded.uploadId,
                 previewUrl: uploaded.imageUrl,
                 uploading: false,
+                error: null,
               }
             : g
         )
@@ -172,6 +202,7 @@ export function CreatorStudio({
           g.localKey === localKey
             ? {
                 ...g,
+                previewUrl: previousPreview,
                 uploading: false,
                 error: msg,
               }
@@ -179,6 +210,8 @@ export function CreatorStudio({
         )
       );
       pushToast(msg, 'warning');
+    } finally {
+      URL.revokeObjectURL(localPreview);
     }
   }
 
@@ -209,6 +242,36 @@ export function CreatorStudio({
   ) {
     setGifts((prev) =>
       prev.map((g) => (g.localKey === localKey ? { ...g, [field]: value } : g))
+    );
+  }
+
+  function updateGiftType(localKey: string, idx: number, nextType: GiftType) {
+    setGifts((prev) =>
+      prev.map((g) =>
+        g.localKey === localKey ? { ...g, giftType: nextType, error: null } : g
+      )
+    );
+    pushToast(
+      nextType === 'VALOR'
+        ? `Carta ${idx + 1} mudada para valor em dinheiro via Pix.`
+        : `Carta ${idx + 1} mudada para presente físico / item.`,
+      'info'
+    );
+  }
+
+  function updateGiftCashMask(localKey: string, rawValue: string) {
+    const { cents, displayValue } = parseBrlMaskInput(rawValue);
+    setGifts((prev) =>
+      prev.map((g) =>
+        g.localKey === localKey
+          ? {
+              ...g,
+              cashValueCents: cents > 0 ? cents : null,
+              cashMaskInput: displayValue,
+              error: null,
+            }
+          : g
+      )
     );
   }
 
@@ -244,15 +307,23 @@ export function CreatorStudio({
       return;
     }
 
-    const emptyCardIdx = gifts.findIndex((g) => g.name.trim().length < 1);
-    if (emptyCardIdx !== -1) {
-      const msg = `Preencha o nome do presente na Carta ${emptyCardIdx + 1}.`;
+    const incompleteCardIdx = gifts.findIndex((g) =>
+      g.giftType === 'VALOR'
+        ? !g.cashValueCents || g.cashValueCents <= 0
+        : g.name.trim().length < 1
+    );
+    if (incompleteCardIdx !== -1) {
+      const incomplete = gifts[incompleteCardIdx];
+      const msg =
+        incomplete.giftType === 'VALOR'
+          ? `Preencha o valor em R$ na Carta ${incompleteCardIdx + 1}.`
+          : `Preencha o nome do presente na Carta ${incompleteCardIdx + 1}.`;
       setCreateError(msg);
       pushToast(msg, 'warning');
       return;
     }
 
-    if (gifts.some((g) => g.uploading)) {
+    if (gifts.some((g) => g.giftType === 'ITEM' && g.uploading)) {
       const msg = 'Aguarde o envio das fotos terminar.';
       setCreateError(msg);
       pushToast(msg, 'warning');
@@ -268,11 +339,23 @@ export function CreatorStudio({
         recipientName: recipientName.trim(),
         expiresInDays: expDays,
         retentionDays: 30,
-        gifts: gifts.map((g) => ({
-          name: g.name.trim(),
-          hint: g.hint.trim(),
-          uploadId: g.uploadId,
-        })),
+        gifts: gifts.map((g) =>
+          g.giftType === 'VALOR'
+            ? {
+                giftType: 'VALOR',
+                name: buildCashGiftName(g.cashValueCents ?? 0),
+                hint: g.hint.trim(),
+                cashValueCents: g.cashValueCents,
+                uploadId: null,
+              }
+            : {
+                giftType: 'ITEM',
+                name: g.name.trim(),
+                hint: g.hint.trim(),
+                cashValueCents: null,
+                uploadId: g.uploadId,
+              }
+        ),
       });
 
       setJustPublished({
@@ -329,6 +412,39 @@ export function CreatorStudio({
     await refreshRounds();
   }
 
+  function handleReuseRound(round: CreatorRoundRecord) {
+    setSkinId(round.skinId);
+    setTitle(round.title);
+    setRecipientName('');
+    setShowBackPreview(false);
+    setJustPublished(null);
+    setCreateError(null);
+    setGifts(
+      round.gifts.map((g) => {
+        const giftType: GiftType = g.giftType === 'VALOR' ? 'VALOR' : 'ITEM';
+        const cents = giftType === 'VALOR' ? (g.cashValueCents ?? null) : null;
+        return {
+          localKey: crypto.randomUUID(),
+          giftType,
+          name: giftType === 'VALOR' ? '' : g.name,
+          hint: g.hint || '',
+          cashValueCents: cents,
+          cashMaskInput: cents && cents > 0 ? formatBrlCurrency(cents) : '',
+          uploadId: giftType === 'ITEM' ? (g.uploadId ?? null) : null,
+          previewUrl: giftType === 'ITEM' ? (g.imageUrl ?? null) : null,
+          uploading: false,
+          error: null,
+        };
+      })
+    );
+    setActiveTab('create');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    pushToast(
+      `Mesa "${round.title}" copiada! Agora preencha apenas para quem é a nova surpresa.`,
+      'success'
+    );
+  }
+
   async function handleDeleteAccount() {
     setDeletingAccount(true);
     try {
@@ -339,12 +455,16 @@ export function CreatorStudio({
     }
   }
 
-  const filledCount = gifts.filter((g) => g.name.trim().length > 0).length;
+  const filledCount = gifts.filter((g) =>
+    g.giftType === 'VALOR'
+      ? Boolean(g.cashValueCents && g.cashValueCents > 0)
+      : g.name.trim().length > 0
+  ).length;
   const isReadyToGenerate =
     title.trim().length >= 2 &&
     recipientName.trim().length >= 1 &&
     filledCount === gifts.length &&
-    !gifts.some((g) => g.uploading);
+    !gifts.some((g) => g.giftType === 'ITEM' && g.uploading);
 
   return (
     <TableBackdrop skin={skin}>
@@ -352,7 +472,7 @@ export function CreatorStudio({
       <header className="w-full bg-[#0c0807]/88 backdrop-blur-md border-b border-white/12 sticky top-0 z-30">
         <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
           <span className="font-display text-xl font-semibold tracking-tight text-[#faf2e6] whitespace-nowrap shrink-0">
-            Mesa de Presentes
+            Seu Presente
           </span>
 
           <nav className="flex items-center gap-6 text-sm">
@@ -542,12 +662,7 @@ export function CreatorStudio({
                         }`}
                       >
                         <div className="w-16 h-22 rounded-lg overflow-hidden shrink-0 border border-white/15 shadow-md">
-                          <img
-                            src={option.scene.cardBackImage}
-                            alt={option.name}
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover"
-                          />
+                          <CardBackVisual skin={option} />
                         </div>
                         <div className="min-w-0 space-y-1">
                           <div className="font-display text-xl font-semibold text-[#fcf6ee]">
@@ -640,6 +755,12 @@ export function CreatorStudio({
                       canRemove={gifts.length > 2}
                       showBackPreview={showBackPreview}
                       gift={gift}
+                      onChangeGiftType={(nextType) =>
+                        updateGiftType(gift.localKey, index, nextType)
+                      }
+                      onChangeCashMask={(rawValue) =>
+                        updateGiftCashMask(gift.localKey, rawValue)
+                      }
                       onChangeField={(field, value) =>
                         updateGiftField(gift.localKey, field, value)
                       }
@@ -657,7 +778,7 @@ export function CreatorStudio({
                       type="button"
                       onClick={addGiftSlot}
                       aria-label="Adicionar nova carta de presente"
-                      className="group w-60 sm:w-64 aspect-[3/4] rounded-xl border-2 border-dashed border-amber-300/45 hover:border-amber-300 bg-[#120d0b]/75 hover:bg-[#1a120f]/90 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-6 text-center transition-all cursor-pointer shadow-[0_12px_30px_rgba(0,0,0,0.55)]"
+                      className="group w-64 sm:w-[272px] aspect-[3/4] rounded-xl border-2 border-dashed border-amber-300/45 hover:border-amber-300 bg-[#120d0b]/75 hover:bg-[#1a120f]/90 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-6 text-center transition-all cursor-pointer shadow-[0_12px_30px_rgba(0,0,0,0.55)]"
                     >
                       <span className="w-14 h-14 rounded-full border border-amber-300/60 bg-amber-400/15 group-hover:bg-amber-400/25 group-hover:scale-105 flex items-center justify-center transition-all">
                         <Plus className="w-7 h-7 text-amber-200" />
@@ -682,7 +803,7 @@ export function CreatorStudio({
                     text={
                       isReadyToGenerate
                         ? `Tudo pronto com ${gifts.length} cartas na mesa! Gere o link único abaixo e envie para ${recipientName.trim()}.`
-                        : `Falta pouco: preencha o nome da rodada, quem recebe e o nome em cada carta (${filledCount}/${gifts.length}). Foto e dica são opcionais.`
+                        : `Falta pouco: preencha o nome da rodada, quem recebe e o presente ou valor em cada carta (${filledCount}/${gifts.length}). Descrição é opcional.`
                     }
                   />
 
@@ -826,6 +947,15 @@ export function CreatorStudio({
 
                           <button
                             type="button"
+                            onClick={() => handleReuseRound(round)}
+                            className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${roundSkin.card.secondaryButtonClass}`}
+                          >
+                            <CopyPlus className="w-3.5 h-3.5" />
+                            <span>Reutilizar</span>
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => onOpenPlayPath(round.slug)}
                             className={`px-3.5 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${roundSkin.card.secondaryButtonClass}`}
                           >
@@ -856,7 +986,11 @@ export function CreatorStudio({
 
                       {round.status === 'CHOSEN' && chosenGift && (
                         <div className="rounded-xl bg-black/55 border border-amber-400/35 p-4 flex flex-wrap items-center gap-4">
-                          {chosenGift.imageUrl ? (
+                          {chosenGift.giftType === 'VALOR' ? (
+                            <div className="w-16 h-12 rounded-md bg-[#0a2a25] border border-[#32BCAD]/40 flex items-center justify-center shrink-0">
+                              <PixLogoMark className="w-6 h-6" />
+                            </div>
+                          ) : chosenGift.imageUrl ? (
                             <img
                               src={chosenGift.imageUrl}
                               alt={chosenGift.name}

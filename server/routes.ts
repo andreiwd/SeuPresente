@@ -3,6 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
+import {
+  buildCashGiftName,
+  MAX_CASH_VALUE_CENTS,
+  type GiftType,
+} from '../src/shared/giftFormat';
 import { isValidSkinId, type SkinId } from '../src/shared/skinsMeta';
 import {
   db,
@@ -16,34 +21,45 @@ import {
 import {
   getEmailProviderMode,
   sendGabaritoEmail,
+  sendPasswordResetEmail,
   sendResultadoEmail,
   sendWelcomeRegistrationEmail,
 } from './email';
 import {
+  clearSessionCookie,
   createMediaToken,
   createRateLimiter,
   detectImageMime,
   generateOpaqueToken,
   generateSealedPermutation,
   hashPassword,
+  maskEmail,
   mimeToExtension,
+  parseCookieValue,
   sanitizeEmail,
   sanitizeText,
+  SESSION_COOKIE_NAME,
+  setSessionCookie,
   sha256Hex,
+  verifyCookieMutationCsrf,
   verifyEmailDomainDeliverable,
   verifyMediaToken,
   verifyPassword,
 } from './security';
 
+const PERSISTENT_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+
 interface AuthenticatedRequest extends Request {
   creator?: CreatorRow;
   sessionTokenHash?: string;
+  rawSessionToken?: string;
+  authViaCookie?: boolean;
 }
 
 const uploadMiddleware = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5 MB
+    fileSize: 10 * 1024 * 1024, // 10 MB
     files: 1,
   },
 });
@@ -97,14 +113,34 @@ function requireCreatorAuth(
   res: Response,
   next: NextFunction
 ) {
+  let rawToken: string | null = null;
+  let viaCookie = false;
+
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    rawToken = authHeader.slice('Bearer '.length).trim();
+  } else {
+    const cookieVal = parseCookieValue(req, SESSION_COOKIE_NAME);
+    if (cookieVal) {
+      rawToken = cookieVal;
+      viaCookie = true;
+    }
+  }
+
+  if (!rawToken || rawToken.length < 20) {
     return res.status(401).json({ error: 'Sessão não autenticada.' });
   }
-  const rawToken = authHeader.slice('Bearer '.length).trim();
-  if (!rawToken || rawToken.length < 20) {
-    return res.status(401).json({ error: 'Token de sessão inválido.' });
+
+  if (
+    viaCookie &&
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    req.method !== 'OPTIONS' &&
+    !verifyCookieMutationCsrf(req)
+  ) {
+    return res.status(403).json({ error: 'Validação de origem da sessão recusada.' });
   }
+
   const tokenHash = sha256Hex(rawToken);
   const row = db
     .prepare(
@@ -119,6 +155,9 @@ function requireCreatorAuth(
     if (row) {
       db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
     }
+    if (viaCookie) {
+      clearSessionCookie(res, req);
+    }
     return res.status(401).json({ error: 'Sessão expirada. Entre novamente com seu e-mail e senha.' });
   }
 
@@ -132,6 +171,8 @@ function requireCreatorAuth(
     created_at: row.created_at,
   };
   req.sessionTokenHash = tokenHash;
+  req.rawSessionToken = rawToken;
+  req.authViaCookie = viaCookie;
   return next();
 }
 
@@ -238,11 +279,13 @@ export function createApiRouter() {
 
     const rawSession = generateOpaqueToken(32);
     const sessionHash = sha256Hex(rawSession);
-    const sessionExpires = now + 7 * 24 * 60 * 60 * 1000;
+    const sessionExpires = now + PERSISTENT_SESSION_TTL_MS;
 
     db.prepare(
       'INSERT INTO sessions (token_hash, creator_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
     ).run(sessionHash, creatorId, sessionExpires, now);
+
+    setSessionCookie(res, req, rawSession);
 
     return res.status(201).json({
       sessionToken: rawSession,
@@ -282,11 +325,13 @@ export function createApiRouter() {
     const now = Date.now();
     const rawSession = generateOpaqueToken(32);
     const sessionHash = sha256Hex(rawSession);
-    const sessionExpires = now + 7 * 24 * 60 * 60 * 1000;
+    const sessionExpires = now + PERSISTENT_SESSION_TTL_MS;
 
     db.prepare(
       'INSERT INTO sessions (token_hash, creator_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
     ).run(sessionHash, creator.id, sessionExpires, now);
+
+    setSessionCookie(res, req, rawSession);
 
     return res.json({
       sessionToken: rawSession,
@@ -299,7 +344,183 @@ export function createApiRouter() {
     });
   });
 
+  router.post('/auth/forgot-password', authLimiter, async (req, res) => {
+    const email = sanitizeEmail(req.body?.email);
+    if (!email) {
+      return res.status(400).json({ error: 'Informe um endereço de e-mail válido.' });
+    }
+
+    const creator = db
+      .prepare('SELECT id, name, email FROM creators WHERE email = ?')
+      .get(email) as { id: string; name: string; email: string } | undefined;
+
+    if (creator) {
+      const now = Date.now();
+      const rawToken = generateOpaqueToken(32);
+      const tokenHash = sha256Hex(rawToken);
+      const expiresAt = now + 30 * 60 * 1000;
+
+      db.transaction(() => {
+        db.prepare(
+          'UPDATE password_reset_tokens SET used_at = ? WHERE creator_id = ? AND used_at IS NULL'
+        ).run(now, creator.id);
+
+        db.prepare(
+          `INSERT INTO password_reset_tokens (token_hash, creator_id, expires_at, used_at, created_at)
+           VALUES (?, ?, ?, NULL, ?)`
+        ).run(tokenHash, creator.id, expiresAt, now);
+      })();
+
+      const resetUrl = `${getBaseUrl(req)}/redefinir-senha/${encodeURIComponent(rawToken)}`;
+      await sendPasswordResetEmail({
+        creatorId: creator.id,
+        name: creator.name,
+        email: creator.email,
+        resetUrl,
+      }).catch(() => null);
+    }
+
+    return res.json({
+      ok: true,
+      message:
+        'Se existir uma conta cadastrada com esse e-mail, enviamos um link de redefinição de senha para a sua caixa de entrada.',
+    });
+  });
+
+  router.get('/auth/reset-password/:token', (req, res) => {
+    const rawToken = String(req.params.token || '').trim();
+    if (!/^[A-Za-z0-9_-]{20,100}$/.test(rawToken)) {
+      return res.status(400).json({
+        error: 'Link de redefinição inválido. Solicite um novo link na tela de acesso.',
+      });
+    }
+
+    const tokenHash = sha256Hex(rawToken);
+    const row = db
+      .prepare(
+        `SELECT t.expires_at, t.used_at, c.email
+         FROM password_reset_tokens t
+         JOIN creators c ON c.id = t.creator_id
+         WHERE t.token_hash = ?`
+      )
+      .get(tokenHash) as
+      | { expires_at: number; used_at: number | null; email: string }
+      | undefined;
+
+    if (!row || row.used_at !== null || row.expires_at <= Date.now()) {
+      return res.status(400).json({
+        error: 'Este link de redefinição expirou ou já foi utilizado. Solicite um novo link.',
+      });
+    }
+
+    return res.json({
+      valid: true,
+      emailMasked: maskEmail(row.email),
+    });
+  });
+
+  router.post('/auth/reset-password', authLimiter, (req, res) => {
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (!/^[A-Za-z0-9_-]{20,100}$/.test(rawToken)) {
+      return res.status(400).json({
+        error: 'Link de redefinição inválido ou corrompido.',
+      });
+    }
+
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({
+        error: 'A nova senha deve ter no mínimo 6 caracteres.',
+      });
+    }
+
+    const tokenHash = sha256Hex(rawToken);
+    const now = Date.now();
+
+    const result = db.transaction(() => {
+      const row = db
+        .prepare(
+          `SELECT t.creator_id, t.expires_at, t.used_at, c.name, c.email
+           FROM password_reset_tokens t
+           JOIN creators c ON c.id = t.creator_id
+           WHERE t.token_hash = ?`
+        )
+        .get(tokenHash) as
+        | {
+            creator_id: string;
+            expires_at: number;
+            used_at: number | null;
+            name: string;
+            email: string;
+          }
+        | undefined;
+
+      if (!row || row.used_at !== null || row.expires_at <= now) {
+        return { ok: false as const };
+      }
+
+      const newHash = hashPassword(newPassword);
+      db.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE token_hash = ?').run(
+        now,
+        tokenHash
+      );
+      db.prepare('UPDATE creators SET password_hash = ? WHERE id = ?').run(
+        newHash,
+        row.creator_id
+      );
+      db.prepare('DELETE FROM sessions WHERE creator_id = ?').run(row.creator_id);
+
+      const rawSession = generateOpaqueToken(32);
+      const sessionHash = sha256Hex(rawSession);
+      const sessionExpires = now + PERSISTENT_SESSION_TTL_MS;
+      db.prepare(
+        'INSERT INTO sessions (token_hash, creator_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
+      ).run(sessionHash, row.creator_id, sessionExpires, now);
+
+      return {
+        ok: true as const,
+        rawSession,
+        creator: {
+          id: row.creator_id,
+          name: row.name || row.email,
+          email: row.email,
+        },
+      };
+    })();
+
+    if (!result.ok) {
+      return res.status(400).json({
+        error: 'Este link de redefinição expirou ou já foi utilizado. Solicite um novo link.',
+      });
+    }
+
+    setSessionCookie(res, req, result.rawSession);
+
+    return res.json({
+      sessionToken: result.rawSession,
+      creator: result.creator,
+      emailMode: getEmailProviderMode(),
+      topbarNotice: {
+        status: 'DELIVERED',
+        message: 'Senha redefinida com sucesso! Você já está conectado aos seus bastidores.',
+      },
+    });
+  });
+
   router.get('/auth/me', requireCreatorAuth, (req: AuthenticatedRequest, res) => {
+    // Slide persistent session expiration forward until explicit logout
+    if (req.sessionTokenHash && req.rawSessionToken) {
+      db.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(
+        Date.now() + PERSISTENT_SESSION_TTL_MS,
+        req.sessionTokenHash
+      );
+      if (req.authViaCookie) {
+        setSessionCookie(res, req, req.rawSessionToken);
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       creator: {
         id: req.creator!.id,
@@ -318,6 +539,7 @@ export function createApiRouter() {
     if (req.sessionTokenHash) {
       db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(req.sessionTokenHash);
     }
+    clearSessionCookie(res, req);
     res.json({ ok: true });
   });
 
@@ -332,7 +554,7 @@ export function createApiRouter() {
       uploadMiddleware.single('photo')(req, res, (err) => {
         if (err) {
           if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-            return res.status(400).json({ error: 'A foto deve ter no máximo 5 MB.' });
+            return res.status(400).json({ error: 'A foto deve ter no máximo 10 MB.' });
           }
           return res.status(400).json({ error: 'Falha ao receber a foto enviada.' });
         }
@@ -390,15 +612,22 @@ export function createApiRouter() {
         .all(r.id) as GiftRow[];
 
       const mappedGifts = gifts.map((g) => {
-        const mt = g.upload_id ? createMediaToken(g.upload_id, creatorId) : null;
+        const giftType: GiftType = g.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+        const mt =
+          giftType === 'ITEM' && g.upload_id
+            ? createMediaToken(g.upload_id, creatorId)
+            : null;
         return {
           id: g.id,
           initialOrder: g.initial_order,
+          giftType,
           name: g.name,
           hint: g.hint,
+          cashValueCents: giftType === 'VALOR' ? (g.cash_value_cents ?? null) : null,
+          uploadId: giftType === 'ITEM' ? g.upload_id : null,
           sealedSlot: g.sealed_slot,
           imageUrl:
-            g.upload_id && mt
+            giftType === 'ITEM' && g.upload_id && mt
               ? `/api/media/${g.upload_id}?mt=${encodeURIComponent(mt)}`
               : null,
         };
@@ -475,11 +704,40 @@ export function createApiRouter() {
       });
     }
 
-    const parsedGifts: Array<{ name: string; hint: string; uploadId: string | null }> = [];
+    const parsedGifts: Array<{
+      giftType: GiftType;
+      name: string;
+      hint: string;
+      cashValueCents: number | null;
+      uploadId: string | null;
+    }> = [];
     for (let i = 0; i < rawGifts.length; i++) {
       const item = rawGifts[i];
-      const name = sanitizeText(item?.name, 60);
+      const giftType: GiftType = item?.giftType === 'VALOR' ? 'VALOR' : 'ITEM';
       const hint = sanitizeText(item?.hint, 140);
+
+      if (giftType === 'VALOR') {
+        const rawCents = Number(item?.cashValueCents);
+        if (
+          !Number.isInteger(rawCents) ||
+          rawCents < 1 ||
+          rawCents > MAX_CASH_VALUE_CENTS
+        ) {
+          return res.status(400).json({
+            error: `Informe um valor válido em R$ para a Carta ${i + 1}.`,
+          });
+        }
+        parsedGifts.push({
+          giftType: 'VALOR',
+          name: buildCashGiftName(rawCents),
+          hint,
+          cashValueCents: rawCents,
+          uploadId: null,
+        });
+        continue;
+      }
+
+      const name = sanitizeText(item?.name, 60);
       const rawUploadId = typeof item?.uploadId === 'string' ? item.uploadId.trim() : '';
       const uploadId = rawUploadId.length > 0 ? rawUploadId : null;
 
@@ -501,7 +759,13 @@ export function createApiRouter() {
           });
         }
       }
-      parsedGifts.push({ name, hint, uploadId });
+      parsedGifts.push({
+        giftType: 'ITEM',
+        name,
+        hint,
+        cashValueCents: null,
+        uploadId,
+      });
     }
 
     const expiresInDaysRaw = req.body?.expiresInDays;
@@ -545,11 +809,20 @@ export function createApiRouter() {
       );
 
       const insertGift = db.prepare(
-        `INSERT INTO gifts (id, round_id, initial_order, name, hint, upload_id, sealed_slot)
-         VALUES (?, ?, ?, ?, ?, ?, NULL)`
+        `INSERT INTO gifts (id, round_id, initial_order, gift_type, name, hint, cash_value_cents, upload_id, sealed_slot)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
       );
       parsedGifts.forEach((g, idx) => {
-        insertGift.run(crypto.randomUUID(), roundId, idx, g.name, g.hint, g.uploadId);
+        insertGift.run(
+          crypto.randomUUID(),
+          roundId,
+          idx,
+          g.giftType,
+          g.name,
+          g.hint,
+          g.cashValueCents,
+          g.uploadId
+        );
       });
     })();
 
@@ -596,6 +869,7 @@ export function createApiRouter() {
     }
 
     db.prepare('DELETE FROM creators WHERE id = ?').run(creatorId);
+    clearSessionCookie(res, req);
     return res.json({ ok: true });
   });
 
@@ -643,12 +917,14 @@ export function createApiRouter() {
     if (round.status === 'CREATED') {
       const gifts = db
         .prepare(
-          'SELECT initial_order, name, hint, upload_id FROM gifts WHERE round_id = ? ORDER BY initial_order ASC'
+          'SELECT initial_order, gift_type, name, hint, cash_value_cents, upload_id FROM gifts WHERE round_id = ? ORDER BY initial_order ASC'
         )
         .all(round.id) as Array<{
         initial_order: number;
+        gift_type: string;
         name: string;
         hint: string;
+        cash_value_cents: number | null;
         upload_id: string | null;
       }>;
 
@@ -658,14 +934,20 @@ export function createApiRouter() {
         skinId: round.skin_id,
         status: 'CREATED',
         cardCount,
-        gifts: gifts.map((g, idx) => ({
-          index: idx,
-          name: g.name,
-          hint: g.hint,
-          imageUrl: g.upload_id
-            ? `/api/media/${g.upload_id}?roundSlug=${encodeURIComponent(slug)}`
-            : null,
-        })),
+        gifts: gifts.map((g, idx) => {
+          const giftType: GiftType = g.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+          return {
+            index: idx,
+            giftType,
+            name: g.name,
+            hint: g.hint,
+            cashValueCents: giftType === 'VALOR' ? (g.cash_value_cents ?? null) : null,
+            imageUrl:
+              giftType === 'ITEM' && g.upload_id
+                ? `/api/media/${g.upload_id}?roundSlug=${encodeURIComponent(slug)}`
+                : null,
+          };
+        }),
       });
     }
 
@@ -681,12 +963,50 @@ export function createApiRouter() {
       });
     }
 
-    // CHOSEN: Reveal only the chosen gift for the chosen slot
+    // CHOSEN: Choice is final, so return chosenGift plus all sealed slots for the full-table reveal
     const chosenGift = db
-      .prepare('SELECT name, hint, upload_id FROM gifts WHERE id = ? AND round_id = ?')
+      .prepare(
+        'SELECT gift_type, name, hint, cash_value_cents, upload_id FROM gifts WHERE id = ? AND round_id = ?'
+      )
       .get(round.chosen_gift_id, round.id) as
-      | { name: string; hint: string; upload_id: string | null }
+      | {
+          gift_type: string;
+          name: string;
+          hint: string;
+          cash_value_cents: number | null;
+          upload_id: string | null;
+        }
       | undefined;
+
+    const chosenType: GiftType = chosenGift?.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+
+    const allSlots = db
+      .prepare(
+        'SELECT sealed_slot, gift_type, name, hint, cash_value_cents, upload_id FROM gifts WHERE round_id = ? AND sealed_slot IS NOT NULL ORDER BY sealed_slot ASC'
+      )
+      .all(round.id) as Array<{
+      sealed_slot: number;
+      gift_type: string;
+      name: string;
+      hint: string;
+      cash_value_cents: number | null;
+      upload_id: string | null;
+    }>;
+
+    const revealedSlots = allSlots.map((g) => {
+      const giftType: GiftType = g.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+      return {
+        slot: g.sealed_slot,
+        giftType,
+        name: g.name,
+        hint: g.hint,
+        cashValueCents: giftType === 'VALOR' ? (g.cash_value_cents ?? null) : null,
+        imageUrl:
+          giftType === 'ITEM' && g.upload_id
+            ? `/api/media/${g.upload_id}?roundSlug=${encodeURIComponent(slug)}`
+            : null,
+      };
+    });
 
     return res.json({
       title: round.title,
@@ -698,13 +1018,18 @@ export function createApiRouter() {
       chosenAt: round.chosen_at,
       chosenGift: chosenGift
         ? {
+            giftType: chosenType,
             name: chosenGift.name,
             hint: chosenGift.hint,
-            imageUrl: chosenGift.upload_id
-              ? `/api/media/${chosenGift.upload_id}?roundSlug=${encodeURIComponent(slug)}`
-              : null,
+            cashValueCents:
+              chosenType === 'VALOR' ? (chosenGift.cash_value_cents ?? null) : null,
+            imageUrl:
+              chosenType === 'ITEM' && chosenGift.upload_id
+                ? `/api/media/${chosenGift.upload_id}?roundSlug=${encodeURIComponent(slug)}`
+                : null,
           }
         : null,
+      revealedSlots,
     });
   });
 
@@ -868,9 +1193,18 @@ export function createApiRouter() {
 
       if (round.status === 'CHOSEN') {
         const chosenGift = db
-          .prepare('SELECT id, name, hint, upload_id FROM gifts WHERE id = ? AND round_id = ?')
+          .prepare(
+            'SELECT id, gift_type, name, hint, cash_value_cents, upload_id FROM gifts WHERE id = ? AND round_id = ?'
+          )
           .get(round.chosen_gift_id, round.id) as
-          | { id: string; name: string; hint: string; upload_id: string | null }
+          | {
+              id: string;
+              gift_type: string;
+              name: string;
+              hint: string;
+              cash_value_cents: number | null;
+              upload_id: string | null;
+            }
           | undefined;
 
         if (round.chosen_slot !== slot) {
@@ -900,9 +1234,18 @@ export function createApiRouter() {
       }
 
       const targetGift = db
-        .prepare('SELECT id, name, hint, upload_id FROM gifts WHERE round_id = ? AND sealed_slot = ?')
+        .prepare(
+          'SELECT id, gift_type, name, hint, cash_value_cents, upload_id FROM gifts WHERE round_id = ? AND sealed_slot = ?'
+        )
         .get(round.id, slot) as
-        | { id: string; name: string; hint: string; upload_id: string | null }
+        | {
+            id: string;
+            gift_type: string;
+            name: string;
+            hint: string;
+            cash_value_cents: number | null;
+            upload_id: string | null;
+          }
         | undefined;
 
       if (!targetGift) {
@@ -935,19 +1278,51 @@ export function createApiRouter() {
     }
 
     if (txResult.kind === 'already_chosen_different') {
+      const diffType: GiftType =
+        txResult.chosenGift?.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+      const allConflictSlots = db
+        .prepare(
+          'SELECT sealed_slot, gift_type, name, hint, cash_value_cents, upload_id FROM gifts WHERE round_id = ? AND sealed_slot IS NOT NULL ORDER BY sealed_slot ASC'
+        )
+        .all(txResult.round.id) as Array<{
+        sealed_slot: number;
+        gift_type: string;
+        name: string;
+        hint: string;
+        cash_value_cents: number | null;
+        upload_id: string | null;
+      }>;
       return res.status(409).json({
         error: 'Uma carta já foi escolhida nesta mesa e a escolha é definitiva.',
         status: 'CHOSEN',
         chosenSlot: txResult.round.chosen_slot,
         chosenGift: txResult.chosenGift
           ? {
+              giftType: diffType,
               name: txResult.chosenGift.name,
               hint: txResult.chosenGift.hint,
-              imageUrl: txResult.chosenGift.upload_id
-                ? `/api/media/${txResult.chosenGift.upload_id}?roundSlug=${encodeURIComponent(slug)}`
-                : null,
+              cashValueCents:
+                diffType === 'VALOR' ? (txResult.chosenGift.cash_value_cents ?? null) : null,
+              imageUrl:
+                diffType === 'ITEM' && txResult.chosenGift.upload_id
+                  ? `/api/media/${txResult.chosenGift.upload_id}?roundSlug=${encodeURIComponent(slug)}`
+                  : null,
             }
           : null,
+        revealedSlots: allConflictSlots.map((g) => {
+          const giftType: GiftType = g.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+          return {
+            slot: g.sealed_slot,
+            giftType,
+            name: g.name,
+            hint: g.hint,
+            cashValueCents: giftType === 'VALOR' ? (g.cash_value_cents ?? null) : null,
+            imageUrl:
+              giftType === 'ITEM' && g.upload_id
+                ? `/api/media/${g.upload_id}?roundSlug=${encodeURIComponent(slug)}`
+                : null,
+          };
+        }),
       });
     }
 
@@ -980,6 +1355,21 @@ export function createApiRouter() {
       }
     }
 
+    const chosenType: GiftType = chosenGift?.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+
+    const allChosenSlots = db
+      .prepare(
+        'SELECT sealed_slot, gift_type, name, hint, cash_value_cents, upload_id FROM gifts WHERE round_id = ? AND sealed_slot IS NOT NULL ORDER BY sealed_slot ASC'
+      )
+      .all(round.id) as Array<{
+      sealed_slot: number;
+      gift_type: string;
+      name: string;
+      hint: string;
+      cash_value_cents: number | null;
+      upload_id: string | null;
+    }>;
+
     res.setHeader('Cache-Control', 'no-store');
     return res.json({
       status: 'CHOSEN',
@@ -987,20 +1377,38 @@ export function createApiRouter() {
       chosenAt: round.chosen_at,
       chosenGift: chosenGift
         ? {
+            giftType: chosenType,
             name: chosenGift.name,
             hint: chosenGift.hint,
-            imageUrl: chosenGift.upload_id
-              ? `/api/media/${chosenGift.upload_id}?roundSlug=${encodeURIComponent(slug)}`
-              : null,
+            cashValueCents:
+              chosenType === 'VALOR' ? (chosenGift.cash_value_cents ?? null) : null,
+            imageUrl:
+              chosenType === 'ITEM' && chosenGift.upload_id
+                ? `/api/media/${chosenGift.upload_id}?roundSlug=${encodeURIComponent(slug)}`
+                : null,
           }
         : null,
+      revealedSlots: allChosenSlots.map((g) => {
+        const giftType: GiftType = g.gift_type === 'VALOR' ? 'VALOR' : 'ITEM';
+        return {
+          slot: g.sealed_slot,
+          giftType,
+          name: g.name,
+          hint: g.hint,
+          cashValueCents: giftType === 'VALOR' ? (g.cash_value_cents ?? null) : null,
+          imageUrl:
+            giftType === 'ITEM' && g.upload_id
+              ? `/api/media/${g.upload_id}?roundSlug=${encodeURIComponent(slug)}`
+              : null,
+        };
+      }),
     });
   });
 
   // ---------------------------------------------------------------------------
   // Private, Non-Enumerable Media Serving
   // ---------------------------------------------------------------------------
-  router.get('/media/:uploadId', (req, res) => {
+  router.get('/media/:uploadId', async (req, res) => {
     const uploadId = String(req.params.uploadId || '').trim();
     if (!/^[A-Za-z0-9_-]{16,64}$/.test(uploadId)) {
       return res.status(404).end();
@@ -1037,15 +1445,10 @@ export function createApiRouter() {
           | undefined;
 
         if (round && !(round.expires_at !== null && round.expires_at <= Date.now())) {
-          if (round.status === 'CREATED') {
+          if (round.status === 'CREATED' || round.status === 'CHOSEN') {
             const match = db
               .prepare('SELECT 1 FROM gifts WHERE round_id = ? AND upload_id = ? LIMIT 1')
               .get(round.id, upload.id);
-            if (match) authorized = true;
-          } else if (round.status === 'CHOSEN' && round.chosen_gift_id) {
-            const match = db
-              .prepare('SELECT 1 FROM gifts WHERE id = ? AND round_id = ? AND upload_id = ?')
-              .get(round.chosen_gift_id, round.id, upload.id);
             if (match) authorized = true;
           }
         }
@@ -1061,12 +1464,18 @@ export function createApiRouter() {
       return res.status(404).end();
     }
 
-    res.setHeader('Content-Type', upload.mime_type);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'");
-    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    res.setHeader('Cache-Control', 'private, no-store');
-    return res.sendFile(filePath);
+    try {
+      const buffer = await fs.promises.readFile(filePath);
+      res.setHeader('Content-Type', upload.mime_type);
+      res.setHeader('Content-Length', String(buffer.length));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'");
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.status(200).send(buffer);
+    } catch {
+      return res.status(500).end();
+    }
   });
 
   return router;

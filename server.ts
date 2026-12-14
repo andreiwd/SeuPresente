@@ -43,7 +43,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Mesa de Presentes em execução na porta ${PORT} (${isProduction ? 'produção' : 'desenvolvimento'})`);
+    console.log(`Seu Presente em execução na porta ${PORT} (${isProduction ? 'produção' : 'desenvolvimento'})`);
   });
 }
 

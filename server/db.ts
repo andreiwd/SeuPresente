@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -78,8 +79,10 @@ db.exec(`
     id TEXT PRIMARY KEY,
     round_id TEXT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
     initial_order INTEGER NOT NULL,
+    gift_type TEXT NOT NULL DEFAULT 'ITEM' CHECK(gift_type IN ('ITEM', 'VALOR')),
     name TEXT NOT NULL,
     hint TEXT NOT NULL DEFAULT '',
+    cash_value_cents INTEGER,
     upload_id TEXT REFERENCES uploads(id),
     sealed_slot INTEGER
   );
@@ -88,7 +91,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     creator_id TEXT NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
     round_id TEXT REFERENCES rounds(id) ON DELETE SET NULL,
-    email_type TEXT NOT NULL CHECK(email_type IN ('CADASTRO', 'LOGIN', 'GABARITO', 'RESULTADO')),
+    email_type TEXT NOT NULL CHECK(email_type IN ('CADASTRO', 'LOGIN', 'REDEFINICAO', 'GABARITO', 'RESULTADO')),
     recipient_email TEXT NOT NULL,
     subject TEXT NOT NULL,
     html_body TEXT NOT NULL,
@@ -98,10 +101,24 @@ db.exec(`
     created_at INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    token_hash TEXT PRIMARY KEY,
+    creator_id TEXT NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS server_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_rounds_creator ON rounds(creator_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_rounds_slug_hash ON rounds(slug_hash);
   CREATE INDEX IF NOT EXISTS idx_gifts_round ON gifts(round_id, initial_order);
   CREATE INDEX IF NOT EXISTS idx_email_logs_creator ON email_logs(creator_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_pwd_reset_creator ON password_reset_tokens(creator_id, created_at DESC);
 `);
 
 // Safe idempotent migrations for existing SQLite databases
@@ -124,7 +141,7 @@ function ensureSchemaMigrations() {
     db.exec('ALTER TABLE creators ADD COLUMN welcome_notice TEXT');
   }
 
-  // Allow nullable upload_id in gifts if table was created with NOT NULL
+  // Allow nullable upload_id and support gift_type / cash_value_cents in gifts
   const giftCols = db.prepare('PRAGMA table_info(gifts)').all() as Array<{
     name: string;
     notnull: number;
@@ -138,8 +155,10 @@ function ensureSchemaMigrations() {
           id TEXT PRIMARY KEY,
           round_id TEXT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
           initial_order INTEGER NOT NULL,
+          gift_type TEXT NOT NULL DEFAULT 'ITEM' CHECK(gift_type IN ('ITEM', 'VALOR')),
           name TEXT NOT NULL,
           hint TEXT NOT NULL DEFAULT '',
+          cash_value_cents INTEGER,
           upload_id TEXT REFERENCES uploads(id),
           sealed_slot INTEGER
         );
@@ -153,11 +172,26 @@ function ensureSchemaMigrations() {
     db.pragma('foreign_keys = ON');
   }
 
-  // Ensure email_logs CHECK constraint includes CADASTRO
+  const updatedGiftCols = db.prepare('PRAGMA table_info(gifts)').all() as Array<{
+    name: string;
+  }>;
+  const giftColNames = new Set(updatedGiftCols.map((c) => c.name));
+  if (!giftColNames.has('gift_type')) {
+    db.exec("ALTER TABLE gifts ADD COLUMN gift_type TEXT NOT NULL DEFAULT 'ITEM'");
+  }
+  if (!giftColNames.has('cash_value_cents')) {
+    db.exec('ALTER TABLE gifts ADD COLUMN cash_value_cents INTEGER');
+  }
+
+  // Ensure email_logs CHECK constraint includes CADASTRO and REDEFINICAO
   const emailLogTableSql = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'email_logs'")
     .get() as { sql: string } | undefined;
-  if (emailLogTableSql && !emailLogTableSql.sql.includes("'CADASTRO'")) {
+  if (
+    emailLogTableSql &&
+    (!emailLogTableSql.sql.includes("'CADASTRO'") ||
+      !emailLogTableSql.sql.includes("'REDEFINICAO'"))
+  ) {
     db.pragma('foreign_keys = OFF');
     db.transaction(() => {
       db.exec(`
@@ -165,7 +199,7 @@ function ensureSchemaMigrations() {
           id TEXT PRIMARY KEY,
           creator_id TEXT NOT NULL REFERENCES creators(id) ON DELETE CASCADE,
           round_id TEXT REFERENCES rounds(id) ON DELETE SET NULL,
-          email_type TEXT NOT NULL CHECK(email_type IN ('CADASTRO', 'LOGIN', 'GABARITO', 'RESULTADO')),
+          email_type TEXT NOT NULL CHECK(email_type IN ('CADASTRO', 'LOGIN', 'REDEFINICAO', 'GABARITO', 'RESULTADO')),
           recipient_email TEXT NOT NULL,
           subject TEXT NOT NULL,
           html_body TEXT NOT NULL,
@@ -223,8 +257,10 @@ export interface GiftRow {
   id: string;
   round_id: string;
   initial_order: number;
+  gift_type: 'ITEM' | 'VALOR';
   name: string;
   hint: string;
+  cash_value_cents: number | null;
   upload_id: string | null;
   sealed_slot: number | null;
 }
@@ -303,6 +339,23 @@ export function deleteRoundAndAssets(roundId: string) {
       }
     }
   }
+}
+
+export function getOrCreateMediaSigningSecret(): string {
+  const row = db
+    .prepare("SELECT value FROM server_config WHERE key = 'media_signing_key'")
+    .get() as { value: string } | undefined;
+  if (row?.value && row.value.length >= 32) {
+    return row.value;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  db.prepare(
+    "INSERT OR IGNORE INTO server_config (key, value) VALUES ('media_signing_key', ?)"
+  ).run(generated);
+  const stored = db
+    .prepare("SELECT value FROM server_config WHERE key = 'media_signing_key'")
+    .get() as { value: string } | undefined;
+  return stored?.value || generated;
 }
 
 runRetentionAndExpirationSweep();

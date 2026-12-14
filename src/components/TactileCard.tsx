@@ -1,10 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Gift } from 'lucide-react';
+import type { GiftType } from '../shared/giftFormat';
 import type { SkinDefinition } from '../skins/types';
+import { CardBackVisual } from './CardBackVisual';
+import { PixValueArt } from './PixValueArt';
 
 export interface CardFaceData {
+  giftType?: GiftType;
   name: string;
   hint?: string;
+  cashValueCents?: number | null;
   imageUrl?: string | null;
 }
 
@@ -33,8 +38,11 @@ export function TactileCard({
   onClick,
   ariaLabel,
 }: TactileCardProps) {
-  const [backFailed, setBackFailed] = useState(false);
   const [photoFailed, setPhotoFailed] = useState(false);
+
+  useEffect(() => {
+    setPhotoFailed(false);
+  }, [data?.imageUrl]);
 
   const sizeClass = compact
     ? 'w-36 sm:w-44 aspect-[3/4]'
@@ -48,10 +56,18 @@ export function TactileCard({
 
   const WrapperTag = selectable ? 'button' : 'div';
 
-  const systemArtworkStyle =
-    skin.id === 'cassino'
-      ? 'linear-gradient(145deg, #0d3224 0%, #071b13 100%)'
-      : 'linear-gradient(145deg, #4b141c 0%, #240b0e 100%)';
+  const artworkMap: Record<string, string> = {
+    natal: 'linear-gradient(145deg, #4b141c 0%, #240b0e 100%)',
+    cassino: 'linear-gradient(145deg, #0d3224 0%, #071b13 100%)',
+    aniversario: 'linear-gradient(145deg, #4b1d42 0%, #240c1f 100%)',
+    boteco: 'linear-gradient(145deg, #332414 0%, #1a1109 100%)',
+    carros: 'linear-gradient(145deg, #252831 0%, #12141a 100%)',
+    motos: 'linear-gradient(145deg, #3d1215 0%, #1a0809 100%)',
+    games: 'linear-gradient(145deg, #102a33 0%, #07141a 100%)',
+    corporativo: 'linear-gradient(145deg, #1c2432 0%, #0e131b 100%)',
+  };
+  const systemArtworkStyle = artworkMap[skin.id] || artworkMap.natal;
+  const isCashGift = data?.giftType === 'VALOR';
 
   return (
     <WrapperTag
@@ -59,7 +75,7 @@ export function TactileCard({
       onClick={selectable ? onClick : undefined}
       aria-label={ariaLabel}
       className={`group relative perspective-1200 select-none transition-transform duration-200 ease-out ${sizeClass} ${interactiveClasses} ${
-        dimmed ? 'opacity-35 scale-90 brightness-75' : 'opacity-100'
+        dimmed ? 'opacity-85 scale-95 brightness-90 saturate-75' : 'opacity-100'
       }`}
     >
       {/* Ambient card drop shadow on table */}
@@ -91,9 +107,14 @@ export function TactileCard({
           <div
             className={`flex-1 rounded-lg border ${skin.card.frontInnerBorderClass} p-2 sm:p-2.5 flex flex-col overflow-hidden`}
           >
-            {/* Gift photo or crafted system artwork frame */}
+            {/* Gift photo, PIX value artwork, or crafted system artwork frame */}
             <div className="relative w-full aspect-[4/3] rounded-md overflow-hidden bg-[#1e1714]/10 shrink-0">
-              {data?.imageUrl && !photoFailed ? (
+              {isCashGift ? (
+                <PixValueArt
+                  cashValueCents={data?.cashValueCents ?? null}
+                  skin={skin}
+                />
+              ) : data?.imageUrl && !photoFailed ? (
                 <img
                   src={data.imageUrl}
                   alt={data.name}
@@ -137,7 +158,7 @@ export function TactileCard({
                         : 'text-sm sm:text-base'
                   }`}
                 >
-                  {data?.name || ''}
+                  {isCashGift ? 'Presente via Pix' : data?.name || ''}
                 </h3>
                 {data?.hint && (
                   <p
@@ -159,21 +180,12 @@ export function TactileCard({
           </div>
         </div>
 
-        {/* CARD BACK (Ornate Physical Texture) */}
+        {/* CARD BACK (Ornate Physical Texture or Custom Vector Back) */}
         <div
           className={`absolute inset-0 backface-hidden rotate-y-180 rounded-xl overflow-hidden border ${skin.card.backBorderClass}`}
           style={{ background: skin.scene.cardBackFallbackGradient }}
         >
-          {!backFailed && (
-            <img
-              src={skin.scene.cardBackImage}
-              alt=""
-              aria-hidden="true"
-              referrerPolicy="no-referrer"
-              onError={() => setBackFailed(true)}
-              className="h-full w-full object-cover select-none"
-            />
-          )}
+          <CardBackVisual skin={skin} />
 
           {/* Subtle interactive sheen when hoverable */}
           {selectable && (

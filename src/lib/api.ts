@@ -1,3 +1,4 @@
+import type { GiftType } from '../shared/giftFormat';
 import type { SkinId } from '../shared/skinsMeta';
 
 export interface CreatorUser {
@@ -14,8 +15,11 @@ export interface TopbarNotice {
 export interface CreatorGiftRecord {
   id: string;
   initialOrder: number;
+  giftType: GiftType;
   name: string;
   hint: string;
+  cashValueCents: number | null;
+  uploadId: string | null;
   sealedSlot: number | null;
   imageUrl: string | null;
 }
@@ -50,6 +54,15 @@ export interface CreatorRoundRecord {
   emails: CreatorEmailLog[];
 }
 
+export interface RevealedSlotGift {
+  slot: number;
+  giftType: GiftType;
+  name: string;
+  hint: string;
+  cashValueCents: number | null;
+  imageUrl: string | null;
+}
+
 export type PlayRoundResponse =
   | {
       title: string;
@@ -57,7 +70,14 @@ export type PlayRoundResponse =
       skinId: SkinId;
       status: 'CREATED';
       cardCount: number;
-      gifts: Array<{ index: number; name: string; hint: string; imageUrl: string | null }>;
+      gifts: Array<{
+        index: number;
+        giftType: GiftType;
+        name: string;
+        hint: string;
+        cashValueCents: number | null;
+        imageUrl: string | null;
+      }>;
     }
   | {
       title: string;
@@ -76,7 +96,14 @@ export type PlayRoundResponse =
       cardCount: number;
       chosenSlot: number;
       chosenAt: number | null;
-      chosenGift: { name: string; hint: string; imageUrl: string | null } | null;
+      chosenGift: {
+        giftType: GiftType;
+        name: string;
+        hint: string;
+        cashValueCents: number | null;
+        imageUrl: string | null;
+      } | null;
+      revealedSlots?: RevealedSlotGift[];
     }
   | {
       title: string;
@@ -99,16 +126,33 @@ async function parseJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+function buildHeaders(
+  sessionToken?: string | null,
+  withJson = false
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'SeuPresente',
+  };
+  if (withJson) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (sessionToken && sessionToken !== 'cookie-session') {
+    headers.Authorization = `Bearer ${sessionToken}`;
+  }
+  return headers;
+}
+
 export const api = {
   async getHealth() {
-    const res = await fetch('/api/health');
+    const res = await fetch('/api/health', { credentials: 'include' });
     return parseJson<{ ok: boolean; emailMode: 'resend' | 'smtp' | 'local-preview' }>(res);
   },
 
   async register(payload: { name: string; email: string; password: string }) {
     const res = await fetch('/api/auth/register', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildHeaders(null, true),
       body: JSON.stringify(payload),
     });
     return parseJson<{
@@ -122,7 +166,8 @@ export const api = {
   async login(payload: { email: string; password: string }) {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: buildHeaders(null, true),
       body: JSON.stringify(payload),
     });
     return parseJson<{
@@ -133,9 +178,44 @@ export const api = {
     }>(res);
   },
 
-  async getMe(sessionToken: string) {
+  async forgotPassword(email: string) {
+    const res = await fetch('/api/auth/forgot-password', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildHeaders(null, true),
+      body: JSON.stringify({ email }),
+    });
+    return parseJson<{ ok: boolean; message: string }>(res);
+  },
+
+  async validateResetToken(token: string) {
+    const res = await fetch(`/api/auth/reset-password/${encodeURIComponent(token)}`, {
+      credentials: 'include',
+      cache: 'no-store',
+    });
+    return parseJson<{ valid: boolean; emailMasked: string }>(res);
+  },
+
+  async resetPassword(payload: { token: string; newPassword: string }) {
+    const res = await fetch('/api/auth/reset-password', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildHeaders(null, true),
+      body: JSON.stringify(payload),
+    });
+    return parseJson<{
+      sessionToken: string;
+      creator: CreatorUser;
+      emailMode: string;
+      topbarNotice: TopbarNotice | null;
+    }>(res);
+  },
+
+  async getMe(sessionToken?: string | null) {
     const res = await fetch('/api/auth/me', {
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      credentials: 'include',
+      cache: 'no-store',
+      headers: buildHeaders(sessionToken, false),
     });
     return parseJson<{
       creator: CreatorUser;
@@ -144,10 +224,11 @@ export const api = {
     }>(res);
   },
 
-  async logout(sessionToken: string) {
+  async logout(sessionToken?: string | null) {
     const res = await fetch('/api/auth/logout', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      credentials: 'include',
+      headers: buildHeaders(sessionToken, false),
     });
     return parseJson<{ ok: boolean }>(res);
   },
@@ -157,7 +238,8 @@ export const api = {
     form.append('photo', file);
     const res = await fetch('/api/creator/uploads', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      credentials: 'include',
+      headers: buildHeaders(sessionToken, false),
       body: form,
     });
     return parseJson<{ uploadId: string; imageUrl: string; mimeType: string; sizeBytes: number }>(
@@ -167,7 +249,9 @@ export const api = {
 
   async getCreatorRounds(sessionToken: string) {
     const res = await fetch('/api/creator/rounds', {
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      credentials: 'include',
+      cache: 'no-store',
+      headers: buildHeaders(sessionToken, false),
     });
     return parseJson<{ rounds: CreatorRoundRecord[]; emailMode: string }>(res);
   },
@@ -180,15 +264,19 @@ export const api = {
       recipientName: string;
       expiresInDays: number | null;
       retentionDays: number;
-      gifts: Array<{ name: string; hint: string; uploadId: string | null }>;
+      gifts: Array<{
+        giftType: GiftType;
+        name: string;
+        hint: string;
+        cashValueCents: number | null;
+        uploadId: string | null;
+      }>;
     }
   ) {
     const res = await fetch('/api/creator/rounds', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${sessionToken}`,
-      },
+      credentials: 'include',
+      headers: buildHeaders(sessionToken, true),
       body: JSON.stringify(payload),
     });
     return parseJson<{ roundId: string; slug: string; playPath: string }>(res);
@@ -197,7 +285,8 @@ export const api = {
   async deleteRound(sessionToken: string, roundId: string) {
     const res = await fetch(`/api/creator/rounds/${encodeURIComponent(roundId)}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      credentials: 'include',
+      headers: buildHeaders(sessionToken, false),
     });
     return parseJson<{ ok: boolean }>(res);
   },
@@ -205,7 +294,8 @@ export const api = {
   async deleteAccount(sessionToken: string) {
     const res = await fetch('/api/creator/account', {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${sessionToken}` },
+      credentials: 'include',
+      headers: buildHeaders(sessionToken, false),
     });
     return parseJson<{ ok: boolean }>(res);
   },
@@ -240,7 +330,14 @@ export const api = {
       status: 'CHOSEN';
       chosenSlot: number;
       chosenAt: number | null;
-      chosenGift: { name: string; hint: string; imageUrl: string | null } | null;
+      chosenGift: {
+        giftType: GiftType;
+        name: string;
+        hint: string;
+        cashValueCents: number | null;
+        imageUrl: string | null;
+      } | null;
+      revealedSlots?: RevealedSlotGift[];
     }>(res);
   },
 };

@@ -1,15 +1,118 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import type { NextFunction, Request, Response } from 'express';
+import { getOrCreateMediaSigningSecret } from './db';
 
-const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32);
+let cachedSigningKey: Buffer | null = null;
 
 function getSigningKey(): Buffer {
   const envSecret = process.env.SESSION_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) {
     return crypto.createHash('sha256').update(envSecret).digest();
   }
-  return EPHEMERAL_FALLBACK_KEY;
+  if (!cachedSigningKey) {
+    cachedSigningKey = crypto
+      .createHash('sha256')
+      .update(getOrCreateMediaSigningSecret())
+      .digest();
+  }
+  return cachedSigningKey;
+}
+
+export const SESSION_COOKIE_NAME = 'sp_session';
+
+export function parseCookieValue(req: Request, cookieName: string): string | null {
+  const header = req.headers.cookie;
+  if (!header) return null;
+  const pairs = header.split(';');
+  for (const part of pairs) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name === cookieName) {
+      try {
+        return decodeURIComponent(part.slice(eqIdx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function isRequestHttps(req: Request): boolean {
+  const forwardedProto =
+    typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0]?.trim().toLowerCase()
+      : '';
+  return req.secure || forwardedProto === 'https' || process.env.NODE_ENV === 'production';
+}
+
+export function setSessionCookie(
+  res: Response,
+  req: Request,
+  rawToken: string,
+  maxAgeSeconds = 90 * 24 * 60 * 60
+) {
+  const encoded = encodeURIComponent(rawToken);
+  if (isRequestHttps(req)) {
+    res.append(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${maxAgeSeconds}`
+    );
+  } else {
+    res.append(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}`
+    );
+  }
+}
+
+export function clearSessionCookie(res: Response, req: Request) {
+  if (isRequestHttps(req)) {
+    res.append(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
+    );
+  } else {
+    res.append(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+    );
+  }
+}
+
+export function verifyCookieMutationCsrf(req: Request): boolean {
+  const requestedWith = req.headers['x-requested-with'];
+  if (requestedWith !== 'SeuPresente') {
+    return false;
+  }
+
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.length > 0) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const expectedHostRaw =
+        (typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
+          : undefined) || req.get('host');
+      if (!expectedHostRaw) return false;
+      return originHost === expectedHostRaw.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function maskEmail(email: string): string {
+  const atIdx = email.indexOf('@');
+  if (atIdx <= 1) return '***';
+  const local = email.slice(0, atIdx);
+  const domain = email.slice(atIdx + 1);
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}***@${domain}`;
 }
 
 export function generateOpaqueToken(bytes = 32): string {
