@@ -1,0 +1,8 @@
+{
+  "name": "Mesa de Presentes",
+  "description": "Experiência emocional e interativa de escolha de presente por cartas embaralhadas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
